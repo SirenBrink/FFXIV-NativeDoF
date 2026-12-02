@@ -97,7 +97,7 @@ internal sealed unsafe class NativeBackend : IDisposable
             status = hook != null
                 ? "Signatures resolved; observing renders (effect off)"
                 : "Scene signature resolved (diagnostics hook unavailable; effect off)";
-            log.Information("Native DoF 0.1.8: resolved scene signature (guard offsets 0x{Skip:X}/0x{Override:X}); First-person suspension enabled.",
+            log.Information("Native DoF 0.1.9: resolved scene signature (guard offsets 0x{Skip:X}/0x{Override:X}); First-person suspension enabled.",
                 sceneSkipByteOffset, sceneOverrideIntOffset);
         }
         catch (Exception ex)

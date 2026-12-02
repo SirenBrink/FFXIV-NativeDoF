@@ -4,7 +4,7 @@ Experimental Dalamud plugin that enables FFXIV's native updated depth of field d
 
 ## Compatibility
 
-Version **0.1.8**, **Dalamud API 15**, Windows x64. Built against Dalamud 15.0.3.9 and .NET 10.
+Version **0.1.9**, **Dalamud API 15**, Windows x64. Built against Dalamud 15.0.4.2 and .NET 10.
 
 This prototype supports only game build **2026.10.16.0000.0000**, with `ffxiv_dx11.exe` SHA256:
 
@@ -92,7 +92,7 @@ GitHub may delay scheduled runs and disables schedules in public repositories af
 
 ### Feed format
 
-The root `repo.json` lists the plugin for Dalamud. Its install and update URLs point to the `v0.1.8` release's `NativeDof-0.1.8.zip`. The ZIP must contain `NativeDof.dll` and `NativeDof.json` at its root.
+The root `repo.json` lists the plugin for Dalamud. Its install and update URLs point to the `v0.1.9` release's `NativeDof-0.1.9.zip`. The ZIP must contain `NativeDof.dll` and `NativeDof.json` at its root.
 
 For each future release, upload the new ZIP first, then update the feed's `AssemblyVersion`, download URLs, `LastUpdate` (Unix seconds), and any changed compatibility metadata. Keep `InternalName` as `NativeDof`; the feed's version and API level must match the packaged plugin manifest. Publishing a GitHub release alone does not update this feed. The experimental status is described in the listing; GitHub's pre-release flag does not require users to enable Dalamud testing plugins.
 

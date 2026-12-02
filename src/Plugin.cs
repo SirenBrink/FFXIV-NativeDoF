@@ -204,7 +204,7 @@ public sealed class Plugin : IDalamudPlugin
     private sealed class ControlWindow : Window
     {
         private readonly Plugin owner;
-        public ControlWindow(Plugin plugin) : base("Native DoF Prototype 0.1.8###NativeDof")
+        public ControlWindow(Plugin plugin) : base("Native DoF Prototype 0.1.9###NativeDof")
         {
             owner = plugin;
             Size = new Vector2(560, 540);
