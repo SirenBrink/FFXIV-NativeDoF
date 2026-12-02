@@ -12,7 +12,12 @@ function GitHub([string]$Path, [string]$Method='Get', $Body=$null) {
     $parameters = @{ Uri="https://api.github.com/repos/$env:GITHUB_REPOSITORY/$Path"; Method=$Method; Headers=@{
         Authorization="Bearer $env:GH_TOKEN"; Accept='application/vnd.github+json'; 'X-GitHub-Api-Version'='2022-11-28' } }
     if ($null -ne $Body) { $parameters.ContentType='application/json'; $parameters.Body=ConvertTo-Json $Body -Depth 10 }
-    Invoke-RestMethod @parameters
+    $result = Invoke-RestMethod @parameters
+    if ($result -is [Array]) {
+        foreach ($item in $result) { $item }
+    } elseif ($null -ne $result) {
+        $result
+    }
 }
 function Blocked([string]$Reason) {
     Summary $Reason
@@ -20,7 +25,7 @@ function Blocked([string]$Reason) {
     $title = 'Native DoF compatibility maintenance needs attention'
     $body = "Automated maintenance cannot publish an update.`n`n$Reason`n`nThe existing release and plugin feed are retained. Review native compatibility or resolve the build failure, then run the workflow again."
     $issues = @(GitHub 'issues?state=open&per_page=100')
-    $issue = $issues | Where-Object { $_.title -eq $title } | Select-Object -First 1
+    $issue = $issues | Where-Object { -not $_.PSObject.Properties['pull_request'] -and $_.title -eq $title } | Select-Object -First 1
     if ($issue) {
         if ($issue.body -ne $body) { GitHub "issues/$($issue.number)" Patch @{body=$body} | Out-Null }
     } else { GitHub 'issues' Post @{title=$title;body=$body} | Out-Null }

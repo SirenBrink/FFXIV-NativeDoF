@@ -34,3 +34,34 @@ $latest.supportedGameVer='2026.11.01.0000.0000'
 $result=Get-MaintenanceWork $latest $manifest $state $feed
 if (!$result.Needed -or $result.BuildCandidate) { throw 'Game updates should be reported without preparing a build' }
 Write-Output 'PASS: 5 release detection checks'
+
+& {
+    Set-StrictMode -Version Latest
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/Maintain.ps1", [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { throw "Maintain.ps1 parse errors: $($errors -join '; ')" }
+    foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+        if ($fn.Name -in @('Summary','GitHub','Blocked')) { Invoke-Expression $fn.Extent.Text }
+    }
+    $ValidateOnly = $false
+    $prevRepo = $env:GITHUB_REPOSITORY; $prevToken = $env:GH_TOKEN; $prevSummary = $env:GITHUB_STEP_SUMMARY
+    try {
+        $env:GITHUB_REPOSITORY = 'SirenBrink/FFXIV-NativeDoF'
+        $env:GH_TOKEN = 'test-token'
+        $env:GITHUB_STEP_SUMMARY = $null
+        $calls = [System.Collections.Generic.List[object]]::new()
+        function Invoke-RestMethod {
+            [CmdletBinding()]
+            param($Uri, $Method, $Headers, $ContentType, $Body)
+            $calls.Add([pscustomobject]@{ Uri=$Uri; Method=$Method; Body=$Body })
+            if ($Method -eq 'Get') { $PSCmdlet.WriteObject([object[]]@(), $false) } else { [pscustomobject]@{ number=1 } }
+        }
+        Blocked 'Test game-patch reason' | Out-Null
+        if ($calls.Count -ne 2 -or $calls[0].Method -ne 'Get' -or $calls[1].Method -ne 'Post') {
+            throw 'Blocked should open an issue when the open-issues response is an empty array'
+        }
+    } finally {
+        $env:GITHUB_REPOSITORY = $prevRepo; $env:GH_TOKEN = $prevToken; $env:GITHUB_STEP_SUMMARY = $prevSummary
+    }
+}
+Write-Output 'PASS: 1 strict-mode empty GitHub API array check'
