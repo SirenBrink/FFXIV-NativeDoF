@@ -1,20 +1,18 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 
 namespace NativeDof;
 
 internal sealed unsafe class NativeBackend : IDisposable
 {
-    public const string ExpectedHash = "46A52AB1DBE80B9A8D6C4D4531BF66693904200C5135FACACD053EF28A5DE14A";
-    // The frame dispatcher calls native post-effect setup, then rendering.
-    private const int RenderRva = 0x2BAD90;
-    private const int SceneRva = 0x2BA3B0;
-    private const int ManagerGlobalRva = 0x290E498;
+    private const string SceneSignature = "40 53 57 41 54 41 55 48 83 EC 58 65 48 8B 04 25 58 00 00 00 4C 8B E9 8B 15";
+    private const string RenderSignature = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 44 8B 0D";
+    private const int DefaultSceneSkipByteOffset = 0x38358;
+    private const int DefaultSceneOverrideIntOffset = 0x3834C;
     private const int MainView = 0x1E;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void RenderDelegate(nint renderer, byte drawScene, int view);
@@ -22,7 +20,8 @@ internal sealed unsafe class NativeBackend : IDisposable
     private delegate void SceneDelegate(nint renderer);
     private Hook<RenderDelegate>? hook;
     private Hook<SceneDelegate>? sceneHook;
-    private readonly nint managerGlobal;
+    private readonly int sceneSkipByteOffset = DefaultSceneSkipByteOffset;
+    private readonly int sceneOverrideIntOffset = DefaultSceneOverrideIntOffset;
     private readonly IPluginLog log;
     private RenderSettings settings = RenderSettings.Off;
     private long renderCalls;
@@ -40,7 +39,7 @@ internal sealed unsafe class NativeBackend : IDisposable
     private int lastView = -1;
     private string status = "Starting";
     [ThreadStatic] private static bool insideOverride;
-    public bool Available => hook != null && sceneHook != null;
+    public bool Available => sceneHook != null;
     public float CameraDistance
     {
         get
@@ -77,36 +76,29 @@ internal sealed unsafe class NativeBackend : IDisposable
         log = pluginLog;
         try
         {
-            using var process = Process.GetCurrentProcess();
-            var module = process.MainModule ?? throw new InvalidOperationException("No game module");
-            using var file = File.OpenRead(module.FileName);
-            if (Convert.ToHexString(SHA256.HashData(file)) != ExpectedHash)
-                throw new InvalidOperationException("Game executable differs from the verified build; native access disabled.");
-            var address = module.BaseAddress + RenderRva;
-            // Dalamud's hook backend may retain a forwarding jump after unload.
-            // Validate its pristine module snapshot, never the patched live entry.
-            // HookFromAddress handles existing hook chains when reloading.
-            if (!scanner.IsCopy || scanner.Module.BaseAddress != module.BaseAddress)
-                throw new InvalidOperationException("Pristine game-module snapshot unavailable; native access disabled.");
-            var originalEntry = scanner.SearchBase + RenderRva;
-            byte[] expected = Convert.FromHexString("48895C240848896C241048897424185741544155415641574883EC20448B0D");
-            if (!new ReadOnlySpan<byte>((void*)originalEntry, expected.Length).SequenceEqual(expected))
-                throw new InvalidOperationException("Original render entry differs; native access disabled.");
-            byte[] expectedScene = Convert.FromHexString("405357415441554883EC5865488B0425580000004C8BE98B15");
-            if (!new ReadOnlySpan<byte>((void*)(scanner.SearchBase + SceneRva), expectedScene.Length).SequenceEqual(expectedScene))
-                throw new InvalidOperationException("Original scene entry differs; native access disabled.");
-            var managerSignature = scanner.SearchBase + 0x668C5;
-            if (*(byte*)managerSignature != 0x48 || *(byte*)(managerSignature + 1) != 0x8B
-                || *(byte*)(managerSignature + 2) != 0x0D
-                || managerSignature + 7 + *(int*)(managerSignature + 3) != scanner.SearchBase + ManagerGlobalRva)
-                throw new InvalidOperationException("DoF manager signature differs; native access disabled.");
-            managerGlobal = module.BaseAddress + ManagerGlobalRva;
-            hook = interop.HookFromAddress<RenderDelegate>(address, RenderDetour);
-            sceneHook = interop.HookFromAddress<SceneDelegate>(module.BaseAddress + SceneRva, SceneDetour);
-            hook.Enable();
+            if (!scanner.TryScanText(SceneSignature, out var sceneAddress))
+                throw new InvalidOperationException("Scene render signature not found in current game build; native access disabled.");
+
+            if (TryReadSceneGuardOffsets(sceneAddress, out var skipOffset, out var overrideOffset))
+            {
+                sceneSkipByteOffset = skipOffset;
+                sceneOverrideIntOffset = overrideOffset;
+            }
+
+            sceneHook = interop.HookFromAddress<SceneDelegate>(sceneAddress, SceneDetour);
             sceneHook.Enable();
-            status = "Verified build; observing renders (effect off)";
-            log.Information("Native DoF 0.1.8: verified scene and render entries; First-person suspension enabled.");
+
+            if (scanner.TryScanText(RenderSignature, out var renderAddress))
+            {
+                hook = interop.HookFromAddress<RenderDelegate>(renderAddress, RenderDetour);
+                hook.Enable();
+            }
+
+            status = hook != null
+                ? "Signatures resolved; observing renders (effect off)"
+                : "Scene signature resolved (diagnostics hook unavailable; effect off)";
+            log.Information("Native DoF 0.1.8: resolved scene signature (guard offsets 0x{Skip:X}/0x{Override:X}); First-person suspension enabled.",
+                sceneSkipByteOffset, sceneOverrideIntOffset);
         }
         catch (Exception ex)
         {
@@ -117,6 +109,30 @@ internal sealed unsafe class NativeBackend : IDisposable
             status = ex.Message;
             log.Error(ex, "Native DoF backend unavailable");
         }
+    }
+
+    private static bool TryReadSceneGuardOffsets(nint sceneAddress, out int skipByteOffset, out int overrideIntOffset)
+    {
+        skipByteOffset = 0;
+        overrideIntOffset = 0;
+        var bytes = new ReadOnlySpan<byte>((void*)sceneAddress, 160);
+        for (var i = 0; i <= bytes.Length - 8; i++)
+        {
+            // cmp byte ptr [r13+disp32], 0  -> 41 80 BD <disp32> 00
+            if (skipByteOffset == 0 && bytes[i] == 0x41 && bytes[i + 1] == 0x80 && bytes[i + 2] == 0xBD && bytes[i + 7] == 0x00)
+            {
+                var candidate = MemoryMarshal.Read<int>(bytes.Slice(i + 3, 4));
+                if (candidate is > 0x1000 and < 0x100000) skipByteOffset = candidate;
+            }
+            // cmp dword ptr [r13+disp32], -1 -> 41 83 BD <disp32> FF
+            if (overrideIntOffset == 0 && bytes[i] == 0x41 && bytes[i + 1] == 0x83 && bytes[i + 2] == 0xBD && bytes[i + 7] == 0xFF)
+            {
+                var candidate = MemoryMarshal.Read<int>(bytes.Slice(i + 3, 4));
+                if (candidate is > 0x1000 and < 0x100000) overrideIntOffset = candidate;
+            }
+            if (skipByteOffset != 0 && overrideIntOffset != 0) return true;
+        }
+        return false;
     }
 
     public void Publish(RenderSettings value) => Volatile.Write(ref settings, value);
@@ -140,13 +156,13 @@ internal sealed unsafe class NativeBackend : IDisposable
         var current = Volatile.Read(ref settings);
         // Native normal-scene branch guards; cover preparation, all world passes,
         // and final DoF-dependent submission before restoring the original state.
-        if (!current.Apply || insideOverride || IsFirstPerson || *(byte*)(renderer + 0x38358) != 0
-            || *(int*)(renderer + 0x3834C) != -1)
+        if (!current.Apply || insideOverride || IsFirstPerson || *(byte*)(renderer + sceneSkipByteOffset) != 0
+            || *(int*)(renderer + sceneOverrideIntOffset) != -1)
         {
             sceneHook!.Original(renderer);
             return;
         }
-        var manager = *(nint*)managerGlobal;
+        var manager = PostEffectManager.Instance();
         if (!DofMemory.Ready(manager))
         {
             Interlocked.Increment(ref resourceSkips);
@@ -159,9 +175,9 @@ internal sealed unsafe class NativeBackend : IDisposable
         {
             using var scope = new DofOverride(manager, current);
             sceneHook!.Original(renderer);
-            Volatile.Write(ref flagsAtSceneEnd, *(uint*)(manager + DofMemory.FlagsOffset));
+            Volatile.Write(ref flagsAtSceneEnd, (uint)manager->Flags);
             Interlocked.Increment(ref sceneOverrides);
-            Volatile.Write(ref status, "Full-scene native DoF override applied; visual verification required");
+            Volatile.Write(ref status, "Full-scene native DoF override applied");
         }
         finally { insideOverride = false; }
     }
@@ -177,17 +193,23 @@ internal sealed unsafe class NativeBackend : IDisposable
             hook!.Original(renderer, drawScene, view);
             return;
         }
-        var manager = *(nint*)managerGlobal;
-        Volatile.Write(ref flagsAtWorldEntry, *(uint*)(manager + DofMemory.FlagsOffset));
+        var manager = PostEffectManager.Instance();
+        if (manager == null)
+        {
+            hook!.Original(renderer, drawScene, view);
+            return;
+        }
+        Volatile.Write(ref flagsAtWorldEntry, (uint)manager->Flags);
         hook!.Original(renderer, drawScene, view);
         Interlocked.Increment(ref appliedCalls);
         // Observe the CoC consumer, not just the manager values we supplied.
-        var parts = *(nint*)(manager + 0x4C8);
-        var coc = parts == 0 ? 0 : *(nint*)parts;
-        if (coc == 0) return;
-        Volatile.Write(ref cocDisabled, *(byte*)(coc + 0xF6));
-        Volatile.Write(ref effectiveFocus, *(float*)(coc + 0xE0));
-        Volatile.Write(ref effectiveAperture, *(float*)(coc + 0xE4));
+        var parts = manager->DepthOfFieldCoCChain.Parts;
+        if (parts == null || manager->DepthOfFieldCoCChain.PartCount == 0) return;
+        var coc = (PostEffectDepthOfFieldCocLut*)parts[0];
+        if (coc == null) return;
+        Volatile.Write(ref cocDisabled, coc->DisableCoc ? 1 : 0);
+        Volatile.Write(ref effectiveFocus, coc->FocusDistance);
+        Volatile.Write(ref effectiveAperture, coc->FNumber);
     }
 
     public void Dispose()

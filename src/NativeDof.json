@@ -3,7 +3,7 @@
   "Name": "Native DoF Prototype",
   "InternalName": "NativeDof",
   "AssemblyVersion": "0.1.8.0",
-  "Description": "Experimental native gameplay depth of field, with native camera focus or manual focus and aperture controls. Locked to the verified October 16, 2026 game executable. Optional saved activation and separate combat profiles. Use /nativedof.",
+  "Description": "Experimental native gameplay depth of field, with native camera focus or manual focus and aperture controls. Uses signature scanning and FFXIVClientStructs for automatic patch compatibility. Optional saved activation and separate combat profiles. Use /nativedof.",
   "Punchline": "Native gameplay depth of field — experimental local prototype.",
   "ApplicableVersion": "2026.10.16.0000.0000",
   "DalamudApiLevel": 15,

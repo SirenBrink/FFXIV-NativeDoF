@@ -1,8 +1,13 @@
-param([switch]$ValidateOnly)
+param(
+    [switch]$ValidateOnly,
+    [string]$Dotnet = 'dotnet'
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/MaintenancePolicy.ps1"
 Set-Location (Split-Path $PSScriptRoot -Parent)
+
+$IssueTitle = 'Native DoF compatibility maintenance needs attention'
 
 function Summary([string]$Text) {
     Write-Output $Text
@@ -19,22 +24,36 @@ function GitHub([string]$Path, [string]$Method='Get', $Body=$null) {
         $result
     }
 }
+function FindMaintenanceIssue() {
+    $issues = @(GitHub 'issues?state=open&per_page=100')
+    $issues | Where-Object { -not $_.PSObject.Properties['pull_request'] -and $_.title -eq $IssueTitle } | Select-Object -First 1
+}
 function Blocked([string]$Reason) {
     Summary $Reason
     if ($ValidateOnly) { throw $Reason }
-    $title = 'Native DoF compatibility maintenance needs attention'
     $body = "Automated maintenance cannot publish an update.`n`n$Reason`n`nThe existing release and plugin feed are retained. Review native compatibility or resolve the build failure, then run the workflow again."
-    $issues = @(GitHub 'issues?state=open&per_page=100')
-    $issue = $issues | Where-Object { -not $_.PSObject.Properties['pull_request'] -and $_.title -eq $title } | Select-Object -First 1
+    $issue = FindMaintenanceIssue
     if ($issue) {
         if ($issue.body -ne $body) { GitHub "issues/$($issue.number)" Patch @{body=$body} | Out-Null }
-    } else { GitHub 'issues' Post @{title=$title;body=$body} | Out-Null }
+    } else { GitHub 'issues' Post @{title=$IssueTitle;body=$body} | Out-Null }
+}
+function CloseMaintenanceIssue([string]$Comment) {
+    $issue = FindMaintenanceIssue
+    if ($issue) {
+        GitHub "issues/$($issue.number)/comments" Post @{body=$Comment} | Out-Null
+        GitHub "issues/$($issue.number)" Patch @{state='closed'} | Out-Null
+    }
 }
 function CheckedGit([string[]]$Arguments) {
     & git @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Git operation failed: $($Arguments[0])" }
 }
 function SaveJson($Value, [string]$Path) { ConvertTo-Json -InputObject $Value -Depth 10 | Set-Content -LiteralPath $Path -Encoding utf8 }
+function SetTargetFramework([string]$Path, [string]$Framework) {
+    $full = Join-Path $PWD $Path
+    $content = [IO.File]::ReadAllText($full) -replace '<TargetFramework>[^<]+</TargetFramework>', "<TargetFramework>$Framework</TargetFramework>"
+    [IO.File]::WriteAllText($full, $content)
+}
 function AssertPackage([string]$Path, [string]$Version) {
     $archive=[IO.Compression.ZipFile]::OpenRead((Resolve-Path $Path))
     try {
@@ -59,8 +78,12 @@ try {
     $state=Get-Content maintenance.json -Raw | ConvertFrom-Json
     $feed=@(Get-Content repo.json -Raw | ConvertFrom-Json)
     $decision=Get-MaintenanceDecision $latest $manifest $state
-    if ($decision -in @('game-patch','api-change','rollback')) {
-        Blocked "Reason: $decision. Stable Dalamud $($latest.assemblyVersion) targets game $($latest.supportedGameVer) (current-game applicability: $($latest.isApplicableForCurrentGameVer)); this plugin targets $($manifest.ApplicableVersion), API $($manifest.DalamudApiLevel). Game/API changes require independently verified native addresses and layouts. GitHub-hosted runners do not have a licensed game installation."
+    if ($decision -eq 'waiting-for-dalamud') {
+        Summary "Waiting for stable Dalamud to support the current game version (Dalamud $($latest.assemblyVersion), game $($latest.supportedGameVer)). No changes made."
+        exit 0
+    }
+    if ($decision -eq 'rollback') {
+        Blocked "Reason: rollback. Stable Dalamud $($latest.assemblyVersion) is older than last processed $($state.dalamudVersion)."
         exit 0
     }
     $pending=[version]$manifest.AssemblyVersion -gt [version]$feed[0].AssemblyVersion
@@ -78,10 +101,22 @@ try {
     $references=$dlls[0].DirectoryName
     $actual=[Reflection.AssemblyName]::GetAssemblyName($dlls[0].FullName).Version.ToString()
     if ($actual -ne $latest.assemblyVersion) { throw 'Downloaded Dalamud version differs from metadata' }
-    & dotnet restore scripts/VerifyLayouts/VerifyLayouts.csproj --configfile NuGet.Config
-    if ($LASTEXITCODE -ne 0) { throw 'Layout verifier restore failed' }
-    & dotnet run --project scripts/VerifyLayouts/VerifyLayouts.csproj -c Release --no-restore -- "$references/FFXIVClientStructs.dll"
-    if ($LASTEXITCODE -ne 0) { throw 'Native reference layout verification failed' }
+
+    $runtimeMajor=([version]$latest.runtimeVersion).Major
+    $apiMajor=([version]$latest.assemblyVersion).Major
+    $netTfm="net$runtimeMajor.0"
+    $winTfm="net$runtimeMajor.0-windows"
+
+    & $Dotnet restore scripts/VerifyLayouts/VerifyLayouts.csproj "-p:TargetFramework=$netTfm" --configfile NuGet.Config
+    if ($LASTEXITCODE -ne 0) {
+        Blocked "Layout verifier restore failed against .NET $runtimeMajor (Dalamud $actual, game $($latest.supportedGameVer))."
+        exit 0
+    }
+    & $Dotnet run --project scripts/VerifyLayouts/VerifyLayouts.csproj -c Release --no-restore "-p:TargetFramework=$netTfm" -- "$references/FFXIVClientStructs.dll"
+    if ($LASTEXITCODE -ne 0) {
+        Blocked "Required FFXIVClientStructs types or fields are missing in Dalamud $actual (game $($latest.supportedGameVer))."
+        exit 0
+    }
 
     $version=([version]$manifest.AssemblyVersion).ToString(3)
     if (!$ValidateOnly -and !$pending) {
@@ -102,25 +137,37 @@ try {
         $projectPath=Join-Path $PWD 'src/NativeDof.csproj'
         $project=[IO.File]::ReadAllText($projectPath) -replace '<Version>[^<]+</Version>',"<Version>$version</Version>"
         [IO.File]::WriteAllText($projectPath,$project)
+        SetTargetFramework 'src/NativeDof.csproj' $winTfm
+        SetTargetFramework 'tests/NativeDof.Tests.csproj' $netTfm
+        SetTargetFramework 'scripts/VerifyLayouts/VerifyLayouts.csproj' $netTfm
         foreach($path in @('src/Plugin.cs','src/NativeBackend.cs')) {
             $full=Join-Path $PWD $path
             [IO.File]::WriteAllText($full,[IO.File]::ReadAllText($full).Replace("Native DoF Prototype $oldVersion","Native DoF Prototype $version").Replace("Native DoF $oldVersion`:","Native DoF $version`:"))
         }
         $manifest.AssemblyVersion="$version.0"
+        $manifest.ApplicableVersion=$latest.supportedGameVer
+        $manifest.DalamudApiLevel=$apiMajor
         SaveJson $manifest 'src/NativeDof.json'
-        $state.dalamudVersion=$latest.assemblyVersion
-        SaveJson $state 'maintenance.json'
+        $stateObj=[ordered]@{
+            dalamudVersion=$latest.assemblyVersion
+            gameVersion=$latest.supportedGameVer
+            runtimeVersion=$latest.runtimeVersion
+        }
+        SaveJson $stateObj 'maintenance.json'
         $readme=[IO.File]::ReadAllText((Join-Path $PWD 'README.md'))
         $readme=$readme -replace 'Version \*\*\d+\.\d+\.\d+\*\*,',"Version **$version**,"
         $readme=$readme -replace 'Built against Dalamud [\d.]+ and',"Built against Dalamud $($latest.assemblyVersion) and"
         $readme=$readme -replace '`v[\d.]+` release''s `NativeDof-[\d.]+\.zip`', ('`v'+$version+'` release''s `NativeDof-'+$version+'.zip`')
         [IO.File]::WriteAllText((Join-Path $PWD 'README.md'),$readme)
     }
-    & ./build.ps1 -DalamudLibPath $references
-    if ($LASTEXITCODE -ne 0) { throw 'Build or regression tests failed' }
+    & ./build.ps1 -DalamudLibPath $references -Dotnet $Dotnet -RuntimeMajor $runtimeMajor
+    if ($LASTEXITCODE -ne 0) {
+        Blocked "Build or regression tests failed against Dalamud $actual (API $apiMajor, .NET $($latest.runtimeVersion), game $($latest.supportedGameVer))."
+        exit 0
+    }
     $package="release/NativeDof-$version.zip"
     AssertPackage $package $version
-    if ($ValidateOnly) { Summary "Validation passed against stable Dalamud $actual. No release, repository or issue changes made."; exit 0 }
+    if ($ValidateOnly) { Summary "Validation passed against stable Dalamud $actual (API $apiMajor, .NET $($latest.runtimeVersion), game $($latest.supportedGameVer)). No release, repository or issue changes made."; exit 0 }
 
     # Stop on concurrent source changes; never rebase and publish a package built from different code.
     CheckedGit @('fetch','origin','main')
@@ -128,8 +175,8 @@ try {
     CheckedGit @('config','user.name','github-actions[bot]')
     CheckedGit @('config','user.email','41898282+github-actions[bot]@users.noreply.github.com')
     if (!$pending) {
-        CheckedGit @('add','--','src/NativeDof.csproj','src/NativeDof.json','src/Plugin.cs','src/NativeBackend.cs','maintenance.json','README.md')
-        CheckedGit @('commit','-m',"Build Native DoF $version against Dalamud $actual")
+        CheckedGit @('add','--','src/NativeDof.csproj','tests/NativeDof.Tests.csproj','scripts/VerifyLayouts/VerifyLayouts.csproj','src/NativeDof.json','src/Plugin.cs','src/NativeBackend.cs','maintenance.json','README.md')
+        CheckedGit @('commit','-m',"Build Native DoF $version against Dalamud $actual (game $($latest.supportedGameVer), .NET $runtimeMajor)")
         CheckedGit @('push','origin','HEAD:main')
     }
     $tag="v$version"
@@ -137,7 +184,7 @@ try {
     $releases=@(GitHub 'releases?per_page=100')
     $release=$releases | Where-Object tag_name -eq $tag | Select-Object -First 1
     if (!$release) {
-        $notes="Rebuilt against stable Dalamud $actual for verified game build $($manifest.ApplicableVersion).`n`nNative reference layouts, release build and regression tests passed. Native hooks and the exact executable guard are unchanged. This automated release has not been visually tested in-game. Update through /xlplugins using the existing custom repository URL."
+        $notes="Rebuilt against stable Dalamud $actual (API $apiMajor, .NET $($latest.runtimeVersion)) for game build $($manifest.ApplicableVersion).`n`nFFXIVClientStructs API verification, release build, and regression tests passed. Update through /xlplugins using the existing custom repository URL."
         $release=GitHub 'releases' Post @{tag_name=$tag;target_commitish=$sha;name="Native DoF $version";body=$notes;draft=$true;prerelease=$true}
     }
     $asset=$release.assets | Where-Object name -eq "NativeDof-$version.zip" | Select-Object -First 1
@@ -160,6 +207,7 @@ try {
     CheckedGit @('push','origin','HEAD:main')
     $publishedFeed=Invoke-RestMethod "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$((git rev-parse HEAD).Trim())/repo.json"
     if ($publishedFeed[0].AssemblyVersion -ne $manifest.AssemblyVersion) { throw 'Published feed verification failed' }
+    CloseMaintenanceIssue "Resolved by automated release [Native DoF $version](https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag) (Dalamud $actual, API $apiMajor, .NET $($latest.runtimeVersion), game $($manifest.ApplicableVersion))."
     Summary "Published [Native DoF $version](https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag) and updated the plugin feed."
 } catch {
     if (!$ValidateOnly -and $env:GITHUB_ACTIONS -eq 'true') {

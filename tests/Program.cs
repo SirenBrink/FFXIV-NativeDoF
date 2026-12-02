@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
+using FFXIVClientStructs.FFXIV.Client.Graphics.PostEffect;
 using NativeDof;
 
 unsafe class Program
@@ -40,73 +42,80 @@ unsafe class Program
         Check(policy.Evaluate(eligible with { Available = false }, false, false, false, 0, 22) == "Unavailable", "Unsupported backend cannot activate");
         Check(policy.Evaluate(eligible, true, true, true, float.NaN, 23) == ActivationPolicy.Active, "Invalid delay repaired");
         Check(ActivationPolicy.CleanDelay(-1) == 0 && ActivationPolicy.CleanDelay(999) == 30, "Delay bounded");
-        Check(Marshal.SizeOf<DofParameters>() == 0x34, "Native parameter size");
-        Check((int)Marshal.OffsetOf<DofParameters>(nameof(DofParameters.FocusDistance)) == 0x20, "Focus offset");
-        Check((int)Marshal.OffsetOf<DofParameters>(nameof(DofParameters.FNumber)) == 0x24, "Aperture offset");
-        byte* manager = stackalloc byte[0x48C0];
-        new Span<byte>(manager, 0x48C0).Fill(0xA5);
-        var flags = (uint*)(manager + DofMemory.FlagsOffset);
-        var parameters = (DofParameters*)(manager + DofMemory.ParametersOffset);
-        *parameters = new DofParameters { Updated = 0, ManualCurve = 1, OverrideFocus = 0,
-            FocusDistance = 12, FNumber = 8, CocDivisor = 33, MaskRate = 0.5f };
-        *flags = 0x4000;
-        var baseline = new ReadOnlySpan<byte>(manager, 0x48C0).ToArray();
-        using (var scope = new DofOverride((nint)manager, RenderSettings.Create(true, false, 6, 2.8f)))
+
+        var managerSize = sizeof(PostEffectManager);
+        Check(managerSize > 0, "PostEffectManager struct size positive");
+        byte* raw = stackalloc byte[managerSize];
+        new Span<byte>(raw, managerSize).Fill(0xA5);
+        var manager = (PostEffectManager*)raw;
+        manager->DepthOfField = new PostEffectDepthOfFieldParameters
         {
-            Check(*flags == 0x4080, "Only DoF flag enabled");
-            Check(parameters->Updated == 1 && parameters->ManualCurve == 0 && parameters->OverrideFocus == 1,
+            UseUpdatedDepthOfField = false,
+            UseManualDepthOfField = true,
+            UseFocusDistanceOverride = false,
+            FocusDistance = 12,
+            FNumber = 8,
+            CocNormalizationDivisor = 33,
+            EffectMaskRate = 0.5f,
+        };
+        manager->Flags = (PostEffectFlags)0x4000;
+        var baseline = new ReadOnlySpan<byte>(raw, managerSize).ToArray();
+        using (var scope = new DofOverride(manager, RenderSettings.Create(true, false, 6, 2.8f)))
+        {
+            Check(manager->Flags == ((PostEffectFlags)0x4000 | PostEffectFlags.DepthOfField), "Only DoF flag enabled");
+            Check(manager->DepthOfField.UseUpdatedDepthOfField && !manager->DepthOfField.UseManualDepthOfField && manager->DepthOfField.UseFocusDistanceOverride,
                 "Physical DoF with manual focus");
-            Check(parameters->FocusDistance == 6 && parameters->FNumber == 2.8f, "Requested settings applied");
-            Check(parameters->CocDivisor == 33 && parameters->MaskRate == 0.5f, "Native tuning preserved");
+            Check(manager->DepthOfField.FocusDistance == 6 && manager->DepthOfField.FNumber == 2.8f, "Requested settings applied");
+            Check(manager->DepthOfField.CocNormalizationDivisor == 33 && manager->DepthOfField.EffectMaskRate == 0.5f, "Native tuning preserved");
         }
-        Check(new ReadOnlySpan<byte>(manager, 0x48C0).SequenceEqual(baseline), "Exact restoration and neighboring memory preserved");
+        Check(new ReadOnlySpan<byte>(raw, managerSize).SequenceEqual(baseline), "Exact restoration and neighboring memory preserved");
         try
         {
-            using var scope = new DofOverride((nint)manager, RenderSettings.Create(true, true, 5, 8, true, 15, 60, 0.35f));
-            Check(parameters->ManualCurve == 1 && parameters->NearBlurRate == 0, "Background curve disables foreground blur");
-            Check(parameters->FarFocus == 15 && parameters->FarBlur == 60 && parameters->FarBlurRate == 0.35f,
+            using var scope = new DofOverride(manager, RenderSettings.Create(true, true, 5, 8, true, 15, 60, 0.35f));
+            Check(manager->DepthOfField.UseManualDepthOfField && manager->DepthOfField.NearBlurRate == 0, "Background curve disables foreground blur");
+            Check(manager->DepthOfField.FarFocusDistance == 15 && manager->DepthOfField.FarBlurDistance == 60 && manager->DepthOfField.FarBlurRate == 0.35f,
                 "Background range and strength applied independently of aperture");
             throw new InvalidOperationException("Simulated curve render failure");
         }
         catch (InvalidOperationException) { }
-        Check(new ReadOnlySpan<byte>(manager, 0x48C0).SequenceEqual(baseline), "Curve fields restored on exception");
+        Check(new ReadOnlySpan<byte>(raw, managerSize).SequenceEqual(baseline), "Curve fields restored on exception");
         var curve = RenderSettings.Create(true, true, 5, 8, true, 499, float.NaN, float.PositiveInfinity);
         Check(curve.BlurEnd > curve.BlurStart && curve.Strength == 0.15f, "Non-finite curve inputs repaired without singular range");
         curve = RenderSettings.Create(true, true, 5, 8, true, 30, 10, 2);
         Check(curve.BlurEnd == 30.5f && curve.Strength == 1, "Reversed curve range and excessive strength bounded");
         try
         {
-            using var scope = new DofOverride((nint)manager, RenderSettings.Create(true, true, 6, 2.8f));
-            Check(parameters->OverrideFocus == 0, "Native camera focus selected");
-            *flags |= 0x10000;
-            parameters->PreviousFrameWeight = 0.9f;
+            using var scope = new DofOverride(manager, RenderSettings.Create(true, true, 6, 2.8f));
+            Check(!manager->DepthOfField.UseFocusDistanceOverride, "Native camera focus selected");
+            manager->Flags |= PostEffectFlags.Vignetting;
+            manager->DepthOfField.PreviousFrameWeight = 0.9f;
             throw new InvalidOperationException("Simulated render exception");
         }
         catch (InvalidOperationException) { }
-        Check(*flags == 0x14000, "Restoration preserves other effects' flag changes");
-        Check(parameters->FNumber == 8 && parameters->FocusDistance == 12, "Exception restores owned parameters");
-        Check(parameters->PreviousFrameWeight == 0.9f, "Unowned parameter changes retained");
-        *flags |= DofMemory.DofBit;
-        using (var scope = new DofOverride((nint)manager, RenderSettings.Off)) { }
-        Check((*flags & DofMemory.DofBit) != 0, "Originally enabled DoF remains enabled");
+        Check(manager->Flags == ((PostEffectFlags)0x4000 | PostEffectFlags.Vignetting), "Restoration preserves other effects' flag changes");
+        Check(manager->DepthOfField.FNumber == 8 && manager->DepthOfField.FocusDistance == 12, "Exception restores owned parameters");
+        Check(manager->DepthOfField.PreviousFrameWeight == 0.9f, "Unowned parameter changes retained");
+        manager->Flags |= PostEffectFlags.DepthOfField;
+        using (var scope = new DofOverride(manager, RenderSettings.Off)) { }
+        Check((manager->Flags & PostEffectFlags.DepthOfField) != 0, "Originally enabled DoF remains enabled");
         var clamped = RenderSettings.Create(true, false, float.NaN, float.PositiveInfinity);
         Check(clamped.Distance == 5 && clamped.Aperture == 8, "Non-finite inputs repaired");
         clamped = RenderSettings.Create(true, false, -20, 999);
         Check(clamped.Distance == 0.5f && clamped.Aperture == 32, "Inputs bounded");
-        Check(!DofMemory.Ready(0), "Null manager rejected");
-        new Span<byte>(manager, 0x48C0).Clear();
-        Check(!DofMemory.Ready((nint)manager), "Uninitialized resources rejected");
-        *(ulong*)(manager + 0x4410) = ulong.MaxValue;
-        *(nint*)(manager + 0x4010) = 1;
-        *(nint*)(manager + 0x4030) = 1;
-        *(nint*)(manager + 0x4C8) = 1;
-        *(uint*)(manager + 0x4D0) = 1;
-        *(nint*)(manager + 0x500) = 1;
-        *(uint*)(manager + 0x508) = 1;
-        parameters->CocDivisor = 33;
-        Check(DofMemory.Ready((nint)manager), "Ready resources accepted");
-        *(uint*)(manager + 0x508) = 33;
-        Check(!DofMemory.Ready((nint)manager), "Invalid chain rejected");
+        Check(!DofMemory.Ready(null), "Null manager rejected");
+        new Span<byte>(raw, managerSize).Clear();
+        Check(!DofMemory.Ready(manager), "Uninitialized resources rejected");
+        manager->InitializedEffects = ulong.MaxValue;
+        manager->SceneInput = (Texture*)1;
+        manager->Depth = (Texture*)1;
+        manager->DepthOfFieldCoCChain.Parts = (PostEffectPart**)1;
+        manager->DepthOfFieldCoCChain.PartCount = 1;
+        manager->UpdatedDepthOfFieldChain.Parts = (PostEffectPart**)1;
+        manager->UpdatedDepthOfFieldChain.PartCount = 1;
+        manager->DepthOfField.CocNormalizationDivisor = 33;
+        Check(DofMemory.Ready(manager), "Ready resources accepted");
+        manager->UpdatedDepthOfFieldChain.PartCount = 33;
+        Check(!DofMemory.Ready(manager), "Invalid chain rejected");
         Console.WriteLine($"PASS: {checks} checks (activation transitions, layout, restoration, exception path, input validation, resource gating).");
     }
 }

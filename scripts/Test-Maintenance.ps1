@@ -1,25 +1,27 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/MaintenancePolicy.ps1"
 $manifest = [pscustomobject]@{ ApplicableVersion='2026.10.16.0000.0000'; DalamudApiLevel=15 }
-$state = [pscustomobject]@{ gameVersion=$manifest.ApplicableVersion; dalamudVersion='15.0.3.9' }
+$state = [pscustomobject]@{ gameVersion=$manifest.ApplicableVersion; dalamudVersion='15.0.3.9'; runtimeVersion='10.0.0' }
 $latest = [pscustomobject]@{ supportedGameVer=$manifest.ApplicableVersion; assemblyVersion='15.0.3.9'; runtimeVersion='10.0.0'; isApplicableForCurrentGameVer=$true }
 function Check($Expected) {
-    if ((Get-MaintenanceDecision $latest $manifest $state) -ne $Expected) { throw "Expected $Expected" }
+    $actual = Get-MaintenanceDecision $latest $manifest $state
+    if ($actual -ne $Expected) { throw "Expected $Expected, got $actual" }
 }
 Check 'unchanged'
 $latest.assemblyVersion='15.0.3.10'; Check 'rebuild'
-$latest.isApplicableForCurrentGameVer=$false; Check 'game-patch'
+$latest.isApplicableForCurrentGameVer=$false; Check 'waiting-for-dalamud'
 $latest.isApplicableForCurrentGameVer=$true
-$latest.supportedGameVer='2026.11.01.0000.0000'; Check 'game-patch'
+$latest.supportedGameVer='2026.11.25.0000.0000'; Check 'rebuild'
 $latest.supportedGameVer=$manifest.ApplicableVersion
-$latest.assemblyVersion='16.0.0.0'; Check 'api-change'
+$latest.assemblyVersion='16.0.0.0'; Check 'rebuild'
 $latest.assemblyVersion='15.0.3.8'; Check 'rollback'
-$latest.assemblyVersion='15.0.3.10'; $latest.runtimeVersion='11.0.0'; Check 'api-change'
+$latest.assemblyVersion='15.0.3.9'; $latest.runtimeVersion='11.0.0'; Check 'rebuild'
 $latest.runtimeVersion=$null
 $rejected=$false
 try { Get-MaintenanceDecision $latest $manifest $state | Out-Null } catch { $rejected=$true }
 if (!$rejected) { throw 'Incomplete metadata was accepted' }
 Write-Output 'PASS: 8 maintenance decision checks'
+
 $latest.runtimeVersion='10.0.0'; $latest.assemblyVersion='15.0.3.9'
 $manifest | Add-Member AssemblyVersion '0.1.8.0'
 $feed = [pscustomobject]@{ AssemblyVersion='0.1.8.0' }
@@ -30,10 +32,14 @@ $result=Get-MaintenanceWork $latest $manifest $state $feed
 if (!$result.Needed -or !$result.BuildCandidate) { throw 'New compatible revision should build' }
 $latest.assemblyVersion='15.0.3.9'; $feed.AssemblyVersion='0.1.7.0'
 if (!(Get-MaintenanceWork $latest $manifest $state $feed).Needed) { throw 'Incomplete feed publication should resume' }
-$latest.supportedGameVer='2026.11.01.0000.0000'
+$feed.AssemblyVersion='0.1.8.0'
+$latest.supportedGameVer='2026.11.25.0000.0000'; $latest.runtimeVersion='11.0.2'; $latest.assemblyVersion='16.0.0.0'
 $result=Get-MaintenanceWork $latest $manifest $state $feed
-if (!$result.Needed -or $result.BuildCandidate) { throw 'Game updates should be reported without preparing a build' }
-Write-Output 'PASS: 5 release detection checks'
+if (!$result.Needed -or !$result.BuildCandidate -or $result.DotnetMajor -ne 11) { throw 'Game, API, and runtime upgrades should trigger dynamic rebuilds' }
+$latest.isApplicableForCurrentGameVer=$false
+$result=Get-MaintenanceWork $latest $manifest $state $feed
+if ($result.Needed -or $result.BuildCandidate) { throw 'Inapplicable Dalamud releases should wait cleanly' }
+Write-Output 'PASS: 6 release detection checks'
 
 & {
     Set-StrictMode -Version Latest
@@ -41,8 +47,9 @@ Write-Output 'PASS: 5 release detection checks'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/Maintain.ps1", [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw "Maintain.ps1 parse errors: $($errors -join '; ')" }
     foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
-        if ($fn.Name -in @('Summary','GitHub','Blocked')) { Invoke-Expression $fn.Extent.Text }
+        if ($fn.Name -in @('Summary','GitHub','FindMaintenanceIssue','Blocked')) { Invoke-Expression $fn.Extent.Text }
     }
+    $IssueTitle = 'Native DoF compatibility maintenance needs attention'
     $ValidateOnly = $false
     $prevRepo = $env:GITHUB_REPOSITORY; $prevToken = $env:GH_TOKEN; $prevSummary = $env:GITHUB_STEP_SUMMARY
     try {

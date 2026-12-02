@@ -25,6 +25,7 @@ jobs:
     outputs:
       needed: ${{ steps.detect.outputs.needed }}
       build_candidate: ${{ steps.detect.outputs.build_candidate }}
+      dotnet_major: ${{ steps.detect.outputs.dotnet_major }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (Node.js 24)
       - name: Check stable Dalamud release
@@ -48,7 +49,7 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0 (Node.js 24)
         if: needs.detect.outputs.build_candidate == 'true'
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: ${{ needs.detect.outputs.dotnet_major }}.0.x
       - name: Test maintenance decisions
         shell: pwsh
         run: ./scripts/Test-Maintenance.ps1
