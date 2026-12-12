@@ -3,7 +3,7 @@
     "Author": "Comfy",
     "Name": "Native DoF Prototype",
     "InternalName": "NativeDof",
-    "AssemblyVersion": "0.1.9.0",
+    "AssemblyVersion": "0.1.10.0",
     "Description": "Experimental native gameplay depth of field, with native camera focus or manual focus and aperture controls. Uses signature scanning and FFXIVClientStructs for automatic patch compatibility. Optional saved activation and separate combat profiles. Use /nativedof.",
     "Punchline": "Native gameplay depth of field — experimental local prototype.",
     "ApplicableVersion": "2026.11.25.0000.0000",
@@ -16,12 +16,12 @@
       "graphics",
       "dof"
     ],
-    "DownloadLinkInstall": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.9/NativeDof-0.1.9.zip",
+    "DownloadLinkInstall": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.10/NativeDof-0.1.10.zip",
     "RepoUrl": "https://github.com/SirenBrink/FFXIV-NativeDoF",
-    "DownloadLinkTesting": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.9/NativeDof-0.1.9.zip",
+    "DownloadLinkTesting": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.10/NativeDof-0.1.10.zip",
     "IsHide": false,
     "IsTestingExclusive": false,
-    "DownloadLinkUpdate": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.9/NativeDof-0.1.9.zip",
-    "LastUpdate": 1796208058
+    "DownloadLinkUpdate": "https://github.com/SirenBrink/FFXIV-NativeDoF/releases/download/v0.1.10/NativeDof-0.1.10.zip",
+    "LastUpdate": 1797119994
   }
 ]
